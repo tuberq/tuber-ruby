@@ -2,7 +2,7 @@
 
 require 'thread' unless defined?(Mutex)
 
-%w(version configuration errors reply_body http_address backoff outage session fair_lock connection tube job stats schedules cons rates capacity).each do |f|
+%w(version configuration errors reply_body http_address backoff outage session fair_lock connection tube job stats schedules cons rates capacity worker).each do |f|
   require "tuber/#{f}"
 end
 
@@ -176,6 +176,40 @@ class Tuber
     #
     def configuration
       @_configuration ||= Configuration.new
+    end
+
+    # The job this thread is running, under Tuber::Worker or
+    # Tuber::Jobs#process!, or nil. Code far from the job can ask, such as a
+    # put with an `idp:` key: one that's answered with this job's id is a
+    # duplicate of the job that's making it.
+    #
+    # It's the thread's, so it's there inside an Enumerator too, which has a
+    # Thread.current[] of its own, but not in a thread the job starts.
+    #
+    # A lane of a worker's with batches has several, and this is nil there. Its
+    # block can say which it's on, with #with_current_job.
+    #
+    # @return [Tuber::Job, nil]
+    # @example
+    #   Tuber.current_job.touch if Tuber.current_job
+    #
+    def current_job
+      Thread.current.thread_variable_get(:tuber_current_job)
+    end
+
+    # Runs the block with +job+ as #current_job, for a worker loop of your own.
+    #
+    # @param [Tuber::Job] job
+    # @return What the block returns
+    # @example
+    #   Tuber.with_current_job(job) { import(job.body) }
+    #
+    def with_current_job(job)
+      before = current_job
+      Thread.current.thread_variable_set(:tuber_current_job, job)
+      yield
+    ensure
+      Thread.current.thread_variable_set(:tuber_current_job, before)
     end
   end
 end # Tuber
