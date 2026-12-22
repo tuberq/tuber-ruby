@@ -135,6 +135,9 @@ class Tuber
     # @option options [Integer] pri Assign new priority to job
     # @option options [Integer] delay Assign new delay to job
     # @return [Hash{Symbol => String,Number}] Beanstalkd response for the command.
+    # @raise [Tuber::BuriedError] beanstalkd couldn't queue the job, for want
+    #   of memory above all, and buried it: it runs again only once it's
+    #   kicked. This object no longer holds it. Tuber never does this.
     # @example
     #   @tuber.jobs.find(123).release(:pri => 10, :delay => 5)
     #     # => {:status=>"RELEASED", :body=>nil}
@@ -336,11 +339,20 @@ class Tuber
     # @param [String] cmd Beanstalkd command to send.
     # @return [Hash{Symbol => String,Number}] Beanstalkd response for the command.
     # @raise [Tuber::JobNotReserved] Command cannot execute since job is not reserved.
+    # @raise [Tuber::BuriedError] A release buried the job. This object no
+    #   longer holds it then either.
     def settle(cmd)
-      with_reserved(cmd) do
-        @reserved = false
-        @settled = true
-      end
+      with_reserved(cmd) { settled! }
+    rescue BuriedError
+      settled!
+      raise
+    end
+
+    # Notes that this object no longer holds the job, having released or
+    # buried it.
+    def settled!
+      @reserved = false
+      @settled = true
     end
 
     # The job's stats for a release or bury of it: those it was reserved

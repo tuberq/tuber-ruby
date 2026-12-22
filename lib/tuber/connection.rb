@@ -115,7 +115,7 @@ class Tuber
       'reserve-job' => %w[RESERVED],
       'delete' => %w[DELETED],
       'cancel' => %w[CANCELLED],
-      'release' => %w[RELEASED BURIED],
+      'release' => %w[RELEASED],
       'bury' => %w[BURIED],
       'touch' => %w[TOUCHED],
       'touch-all' => %w[TOUCHED_ALL],
@@ -147,9 +147,16 @@ class Tuber
          list-schedules].to_h { |verb| [verb, %w[OK]] }
     ).freeze
 
+    # Replies that refuse one command, by its verb, and are another's
+    # success, so they aren't in UnexpectedResponse::ERROR_STATES.
+    REFUSALS = {
+      # beanstalkd couldn't queue the job, and buried it: a BuriedError
+      'release' => %w[BURIED],
+    }.freeze
+
     # How many of the words after a reply's first are numbers, by the first:
     # those it must have, then those it may. A put's BURIED has the job's id
-    # and a release's none, and kick's KICKED has a count and kick-job's
+    # and a bury's none, and kick's KICKED has a count and kick-job's
     # none. The words after those aren't looked at, so a field a later tuber
     # adds isn't malformed: INSERTED gained the job's state, then its pri.
     REPLY_NUMBERS = {
@@ -876,7 +883,9 @@ class Tuber
       if status == "DRAINING" && cmd.strip.start_with?("drain")
         return { status: status }
       end
-      raise UnexpectedResponse.from_status(status, cmd) if UnexpectedResponse::ERROR_STATES.include?(status)
+      if UnexpectedResponse::ERROR_STATES.include?(status) || REFUSALS[cmd[/\A\S*/]]&.include?(status)
+        raise UnexpectedResponse.from_status(status, cmd)
+      end
       _check_reply!(cmd, res, body_values)
       body = nil
       if status == 'FLUSHED'

@@ -19,6 +19,7 @@ repository's new name.
 * The README has two more of Tuber 0.34.1's `stats`: `total_jobs_created`, every job the server has ever created, which a restart with `-b` keeps where `total_jobs` starts again; and `current_groups_stuck`, the groups a buried job holds up. The gem passes them through as it does any field.
 * The repository is now [tuberq/tuber-ruby](https://github.com/tuberq/tuber-ruby), named for its language as clients in others join it. The gem is still `tuber`, and links to tuberq/tuber-gem go to the new name.
 * Connecting over `http://` or `https://` sends `User-Agent: tuber-ruby/<version>`, where it sent `tuber-gem/<version>`, to match tuber-rs's `tuber-rs/<version>`.
+* `Job#release` raises the new `Tuber::BuriedError` when beanstalkd answers it `BURIED`: it couldn't queue the job, for want of memory above all, and buried it, so the job runs again only once it's kicked. It returned `{status: "BURIED"}`, which looks like a success to a caller that doesn't check, as `process!` didn't for a retry. `process!` leaves such a job buried and goes on to the next, as it did. Tuber never answers a release so. It's a `Tuber::UnexpectedResponse`, as the other refusals are. [More](README.md#error-handling).
 
 ## 0.23.0 (December 17 2026)
 

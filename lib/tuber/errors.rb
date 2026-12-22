@@ -217,6 +217,10 @@ class Tuber
   class OutOfStorageError < UnexpectedResponse; end
   # Raises when the beanstalkd instance is draining and new jobs cannot be inserted
   class DrainingError < UnexpectedResponse; end
+  # Raises when beanstalkd couldn't queue a job being released, for want of
+  # memory above all, and buried it instead. It runs again only once it's
+  # kicked. The client no longer holds it. Tuber never does this.
+  class BuriedError < UnexpectedResponse; end
   # Raises when the job or tube cannot be found
   class NotFoundError < UnexpectedResponse; end
   # Raises when the job reserved is going to be released within a second.

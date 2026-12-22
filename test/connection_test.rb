@@ -1044,7 +1044,8 @@ describe Tuber::Connection do
     it "takes each of a command's own replies, and a field a later tuber adds" do
       {
         'put 0 0 60 5\r\nhello' => ['INSERTED 7', 'INSERTED 7 DELETED', 'INSERTED 7 READY 10', 'INSERTED 7 READY 10 more', 'BURIED 7'],
-        'release 7 0 0' => ['RELEASED', 'BURIED'],
+        'release 7 0 0' => ['RELEASED'],
+        'bury 7 0' => ['BURIED'],
         'kick 5' => ['KICKED 3'],
         'kick-job 7' => ['KICKED'],
         'reserve-mode weighted' => ['RESERVE_MODE weighted', 'USING weighted'],
@@ -1055,6 +1056,13 @@ describe Tuber::Connection do
           assert_equal line[/\A\S+/], answering(line).transmit(command)[:status], "#{command}: #{line}"
         end
       end
+    end
+
+    # Another command's success: see REFUSALS.
+    it "raises a release's BURIED as a refusal, and keeps the socket" do
+      conn = answering('BURIED')
+      assert_raises(Tuber::BuriedError) { conn.transmit('release 7 0 0') }
+      refute_nil conn.connection
     end
 
     it "raises a refusal as itself, and keeps the socket" do
