@@ -8,7 +8,7 @@
 #
 #   ruby -Ilib test/conformance_test.rb
 #
-# conformance-rules: 1
+# conformance-rules: 2
 
 require 'minitest/autorun'
 require 'json'
@@ -112,6 +112,7 @@ module Conformance
       @bodies = Conformance.suite['bodies']
       @profile = profile
       @next = 0
+      @session_ids = {} # by the name the case gives each
       @failures = []
       @judging = true
       @lock = Mutex.new
@@ -190,7 +191,8 @@ module Conformance
 
           want_line, want_rest = ex['send'].b.split("\r\n", 2)
           got = canonical(verb, line, body, used)
-          if got.nil? || got != canonical(want_line[/\A[^ ]*/], want_line, want_rest, used)
+          want_line = name_session(want_line, line)
+          if got.nil? || want_line.nil? || got != canonical(want_line[/\A[^ ]*/], want_line, want_rest, used)
             return refuse(socket, "connection #{conn}: sent #{(line + "\r\n" + body.to_s).inspect}, " \
                                   "where exchange #{@next} sends #{ex['send'].inspect}")
           end
@@ -256,6 +258,18 @@ module Conformance
       data.b
     end
 
+    # +want+, a case's line, with any session it names in braces as the ID that
+    # +line+ sends. nil when that can't be the one, which is the ID the name
+    # had before, or for a new name one that no other has.
+    def name_session(want, line)
+      name = want[/\Asession \{(\w+)\}\z/, 1] or return want
+      id = line[%r{\Asession ([A-Za-z0-9\-+/;.$_()]{1,36})\z}, 1] or return nil
+      @lock.synchronize do
+        @session_ids[name] ||= id unless @session_ids.value?(id)
+        line if @session_ids[name] == id
+      end
+    end
+
     # The README's Matching: nil when it can't be read.
     def canonical(verb, line, rest, used)
       case verb
@@ -296,7 +310,8 @@ module Conformance
 
   # The calls (README § Operations), and what this gem's errors are (§ A case).
   module Harness
-    OPS = %w[use watch ignore put put_batch peek_ready reserve_with_timeout].freeze
+    OPS = %w[use watch ignore put put_batch peek_ready reserve_with_timeout
+             delete release bury touch close].freeze
 
     module_function
 
@@ -313,7 +328,15 @@ module Conformance
       when 'put_batch' then tube.().put_batch(call['bodies'].split(',').map { |body| [body, job.(call)] })
       # The gem's peek answers NOT_FOUND with nil.
       when 'peek_ready' then tube.().peek(:ready) || raise(Tuber::NotFoundError.new('NOT_FOUND', 'peek-ready'))
-      when 'reserve_with_timeout' then client.tubes.reserve(Integer(call['timeout']))
+      when 'reserve_with_timeout'
+        reserved = client.tubes.reserve(Integer(call['timeout']))
+        state[:jobs][reserved.id] = reserved
+      when 'delete', 'touch' then state[:jobs].fetch(call['id']).public_send(call['op'])
+      when 'release'
+        state[:jobs].fetch(call['id']).release(pri: Integer(call['pri']), delay: Integer(call['delay']))
+      when 'bury'
+        state[:jobs].fetch(call['id']).bury({ pri: Integer(call['pri']), reason: call['reason'] }.compact)
+      when 'close' then client.close
       else raise ArgumentError, "no call for #{call['op']}"
       end
     end
@@ -400,7 +423,7 @@ class ConformanceTest < (defined?(Minitest::Test) ? Minitest::Test : MiniTest::U
     outcome = nil
     timed_out = false
     client = nil
-    state = { tube: 'default' }
+    state = { tube: 'default', jobs: {} }
     begin
       Timeout.timeout(Conformance::BOUND) do
         kase['calls'].each_with_index do |call, i|
