@@ -1,6 +1,6 @@
 # Tuber in Rails: design and plan
 
-Status on 2026-12-23: `Tuber::Worker` is on this repo's main branch, unreleased. The
+Status on 2026-12-23: `Tuber::Worker` is in version 0.24.0 of the gem. The
 adapter and its options are in [tuberq/tuber-rails](https://github.com/tuberq/tuber-rails).
 Its worker command, generator and recurring jobs are still a plan. "The brief" below is
 this plan's first version, of 2026-09-16, on the `rails-design` branch.
@@ -202,7 +202,7 @@ last is still queued.
 Each step is of use without the next.
 
 1. **tuber-ruby 0.24.0**: `Tuber.current_job` and `Tuber::Worker`, tested against a real
-   tuber and the outage proxy its tests have. Built, and to be released.
+   tuber and the outage proxy its tests have. Built.
 2. **tuber-rails 0.1.0**: the adapter, options, railtie and worker, tested on Rails 8.0
    and 8.1. The three ways to lose a job are its first tests. The worker is left to do.
 3. **One app moves to it**, the one whose adapter and worker are nearest to this. Whatever
