@@ -1309,6 +1309,7 @@ end
 | Tuber::NotFoundError      | Job or tube not found. |
 | Tuber::TimedOutError      | Reserve timed out. |
 | Tuber::JobNotReserved     | Action requires a reserved job. |
+| Tuber::BuriedError        | Beanstalkd couldn't queue a job being released, for want of memory above all, and buried it: it runs again only once it's kicked. Tuber never does this. |
 | Tuber::OutOfStorageError  | A persistent Tuber's disk budget (`--max-storage-bytes`) is spent. |
 | Tuber::JobTooBigError     | A body is over the server's `max-job-size`. |
 | Tuber::ScheduleSyncError  | Tuber refused a schedule sync; see Recurring Schedules. |
