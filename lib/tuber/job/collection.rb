@@ -284,7 +284,7 @@ class Tuber
           failure = nil
           processor = processors[@current_job.tube]
           begin
-            processor[:block].call(@current_job)
+            Tuber.with_current_job(@current_job) { processor[:block].call(@current_job) }
             # Deleting a job the handler released, buried or deleted would
             # undo what it did.
             @current_job.delete unless @current_job.settled?

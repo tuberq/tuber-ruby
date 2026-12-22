@@ -699,7 +699,58 @@ settled. On beanstalkd, which has no `touch-all`, it touches each job instead.
   [cancelled](#cancelling-a-stuck-job-tuber-0340). That goes to `config.logger`, or
   to standard error without one.
 
+#### Running a worker
+
+`Tuber::Worker` runs jobs on several threads until the process is sent `TERM` or
+`INT`:
+
+```ruby
+worker = Tuber::Worker.new
+
+worker.lane(tubes: { "critical" => 6, "default" => 2 }, threads: 4) do |job|
+  import(job.body)
+end
+
+worker.lane(tubes: "search-updates", batch: 1000, retries: 5) do |jobs|
+  search.push(jobs.map(&:body))
+end
+
+worker.on_error { |error, job| ErrorTracker.notify(error) }
+worker.run
+```
+
+Each lane has threads of its own, so slow jobs in one don't hold up another's.
+
+| Option | |
+|---|---|
+| `tubes:` | One, an Array, or a Hash with weights. Weights share out the threads' time (Tuber's `weighted-fair` mode); without them the most urgent job in any of the tubes comes first |
+| `threads:` | How many, 1 unless given. Each has its own connection |
+| `batch:` | Gives the block up to this many jobs at once, as an Array: those that are ready, without waiting for more (Tuber only) |
+| `retries:` | How often to try a job again when the block raises, 0 unless given. The waits start at about 5 seconds and double, up to 5 minutes. A kick starts the count again (Tuber 0.34.0+) |
+| `keep_alive:` | Seconds a job may take before its TTR is left to run out, 4 hours unless given (see [above](#jobs-that-outlast-their-ttr)) |
+
+| What happens | The worker |
+|---|---|
+| The block returns | Deletes the job |
+| It raises | Logs it, calls `on_error`, and releases the job for a retry or buries it, with the error's class as the reason |
+| It deleted, released or buried the job itself | Leaves the job alone. In a batch, that goes for each job |
+| The server is away, at the start or later | [Waits for it](#workers-wait-for-the-server) |
+| `TERM`, `INT` or `worker.stop!` | Takes no more jobs, and gives those running 8 seconds, or `Tuber::Worker.new(shutdown_timeout: 25)`. It releases what's left, so another worker can start it at once |
+| A thread dies, as of `NoMemoryError` | Stops, and `run` raises the error, so that whatever runs the process starts a whole one again |
+
+Everything it logs goes to `config.logger`, or to standard error without one. With
+`Tuber::Worker.new(session: "worker-1")`, a worker that was killed gives its old jobs
+back as soon as it's started again: the name is a
+[session's](#keeping-jobs-when-the-connection-drops), so only one worker may use it at
+a time.
+
+`Tuber.current_job` is the job the current thread is running, here and in `process!`.
+A batch has several, so there it's nil unless the block says which one it's on, with
+`Tuber.with_current_job(job) { ... }`.
+
 #### Automatic processing
+
+`process!` is the older loop, on one thread. [`Tuber::Worker`](#running-a-worker) does more.
 
 Register handlers for tubes and let `process!` loop over incoming jobs:
 
