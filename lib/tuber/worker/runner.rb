@@ -76,7 +76,7 @@ class Tuber
       end
 
       def work
-        @client = connect
+        connect
         until @worker.stopping?
           jobs = reserve
           next if jobs.empty?
@@ -85,20 +85,40 @@ class Tuber
         end
       end
 
-      # @return [Tuber, nil] nil if told to stop before the server was there
+      # Makes the thread's client, however long the server is away, unless told
+      # to stop first.
+      #
       # @raise [Tuber::NotConnected] It's there, and isn't a queue
+      # @raise What Tuber::Worker#on_connect's block raised
       def connect
-        client = Tuber.new(@address, session: @session)
-        @lane.watch(client)
-        @troubles = 0
-        client
-      rescue *CONNECTION_ERRORS => e
-        client.close if client
-        raise if wrong_address?(e)
+        until @worker.stopping?
+          error = try_to_connect
+          return @troubles = 0 unless error
 
-        log("waiting for the server: #{Worker.describe(e)}") if @troubles.zero?
-        pause
-        retry unless @worker.stopping?
+          @client.close if @client
+          raise error if wrong_address?(error)
+
+          log("waiting for the server: #{Worker.describe(error)}") if @troubles.zero?
+          pause
+        end
+      end
+
+      # @return [Exception, nil] Why the server couldn't be reached
+      def try_to_connect
+        @client = nil
+        begin
+          @client = Tuber.new(@address, session: @session)
+          @lane.watch(@client)
+        rescue *CONNECTION_ERRORS => e
+          return e
+        end
+        # The app's own code, whose SystemCallError can be a file that isn't
+        # there, which waiting won't help. A client whose server is away raises
+        # NotConnected.
+        @worker.connected(@client)
+        nil
+      rescue NotConnected => e
+        e
       end
 
       # Whether trying again won't help: something else answers at the address.

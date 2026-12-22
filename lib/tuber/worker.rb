@@ -27,6 +27,7 @@ class Tuber
   #   worker.lane(tubes: "search-updates", batch: 1000, retries: 5) do |jobs|
   #     search.push(jobs.map(&:body))
   #   end
+  #   worker.on_connect { |client| client.cons.default("shopify", limit: 4) }
   #   worker.on_error { |error, job| ErrorTracker.notify(error) }
   #   worker.run # until TERM or INT
   #
@@ -59,6 +60,7 @@ class Tuber
       @shutdown_timeout = shutdown_timeout
       @lanes = []
       @runners = nil
+      @on_connect = nil
       @on_error = nil
       @stopping = false
       # A Queue and not a condition variable, as #stop! is called from a trap.
@@ -93,6 +95,32 @@ class Tuber
       self
     end
 
+    # Sets what each thread does with its own client before it takes a job, such
+    # as giving `con:` and `rate:` keys their limits. It's called in that
+    # thread, so at the same time as in others, once the lane's tubes are
+    # watched.
+    #
+    # It isn't called again when the client reconnects. The client puts back
+    # what it was given by itself: Tuber::Cons#default and Tuber::Rates#default,
+    # watched tubes and the reserve mode.
+    #
+    # An error it raises stops the worker, and #run raises it. Only
+    # Tuber::NotConnected doesn't: the server is waited for, and it's called
+    # again with a new client.
+    #
+    # @example
+    #   worker.on_connect do |client|
+    #     client.cons.default("shopify", limit: 4)
+    #     client.rates.default("shopify", interval: 500)
+    #   end
+    #
+    # @yield [client] The thread's Tuber
+    # @return [Tuber::Worker] self
+    def on_connect(&block)
+      @on_connect = block
+      self
+    end
+
     # Sets what's told of each error a lane's block raises, for an error
     # tracker. It's logged either way, to Tuber::Configuration#logger. It's
     # called in the thread that ran the job, before the job is buried or
@@ -109,8 +137,9 @@ class Tuber
     # Runs until #stop! is called, or the process is sent TERM or INT. It
     # returns once every thread has stopped. A worker runs once.
     #
-    # @raise [Exception] What a thread died of. Not a job's error, unless it's
-    #   one that no code should rescue, such as NoMemoryError.
+    # @raise [Exception] What a thread died of, or #on_connect's block raised.
+    #   Not a job's error, unless it's one that no code should rescue, such as
+    #   NoMemoryError.
     # @raise [Tuber::NotConnected] The address isn't a Tuber's or a
     #   beanstalkd's. A server that's away is waited for.
     def run
@@ -144,6 +173,13 @@ class Tuber
     #   can look, and finish early.
     def stopping?
       @stopping
+    end
+
+    # A thread's client is ready, but for what the app does with it.
+    #
+    # @api private
+    def connected(client)
+      @on_connect.call(client) if @on_connect
     end
 
     # A thread has ended.
