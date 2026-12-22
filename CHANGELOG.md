@@ -4,12 +4,15 @@ The tuber gem is a fork of [beaneater](https://github.com/beanstalkd/beaneater),
 beaneater 1.1.4. Entries from 1.1.4 down are beaneater's history, kept for reference.
 (0.0.1 was an empty placeholder published to claim the gem name.)
 
-## Unreleased
+## 0.24.0 (December 23 2026)
 
-A worker with threads, batches and retries. For Tuber 0.34.1: the ids of a group's buried jobs. Fixes for what the
-tuber-client-conformance suite found, which the gem now passes: replies it couldn't
-read taken for success, and tube names that could break the command line. And the
-repository's new name.
+A worker with threads, batches and retries. For Tuber 0.34.1: the ids of a group's
+buried jobs. Fixes for what the tuber-client-conformance suite found, which the gem now
+passes: replies it couldn't read taken for success, and tube names that could break the
+command line. And the repository's new name.
+
+Some things raise that didn't: a reply the command can't have, a tube name or job id
+that would break the command line, and a release that beanstalkd answers `BURIED`.
 
 * `Tuber::Worker` runs jobs on several threads, in lanes with their own tubes, weights and block. A lane can take jobs in batches, and try those that fail again with growing waits. Jobs can outlast their TTR, an outage of the server is waited out, and on `TERM` running jobs get 8 seconds before they're released for another worker. If a thread dies the worker stops and raises, rather than carry on with fewer. `on_connect` is given each thread's client before it takes a job, to set `con:` and `rate:` keys' limits, say. `process!` is unchanged. [More](README.md#running-a-worker).
 * `Tuber.current_job` is the job the current thread is running, in a `Tuber::Worker` or `process!`, and `Tuber.with_current_job(job) { ... }` sets it for a loop of your own. A put that's answered with its id is a duplicate of the job that made it.
