@@ -1,280 +1,208 @@
-# ActiveJob support for the tuber gem — design notes
+# Tuber in Rails: design and plan
 
-Status: design agreed in discussion, nothing implemented yet.
-Written 2026-09-16 from a design conversation; intended as the brief for the
-implementation work.
+Status: a plan. Nothing here is built yet. Revised 2026-12-22 from the brief of
+2026-09-16, which is this file's first version in git.
 
-## 1. Where we are
+## Is ActiveJob a good match for Tuber?
 
-The gem is a protocol client (a beaneater fork). It has no ActiveJob support of
-any kind: no adapter, no worker, no Rails integration. The only framework-ish
-piece is `Tuber::Jobs#register` / `#process!`. A Rails app cannot point
-`config.active_job.queue_adapter` at Tuber today.
+For putting jobs, yes. For working them, only partly. So there are two layers, and
+an app can use both in one process.
 
-The tuber server README benchmarks against Sidekiq, Solid Queue and GoodJob.
-Users of all three arrive through ActiveJob, so without an adapter the
-comparison is against tools a Rails developer can actually install and Tuber is
-not one of them.
+| Tuber feature | Through ActiveJob? |
+|---|---|
+| Tube, priority, delay | Yes, ActiveJob has them: queue, priority, `wait` |
+| `idp:`, `con:`, `rate:`, `grp:`, `aft:`, `ttr` | Yes, as options on a job |
+| `put-batch` | Yes, behind `perform_all_later` |
+| Weights, sessions, `keep_alive`, bury reasons | Yes, in the worker. A job's code never sees them |
+| Recurring schedules | Yes: an entry's body is a serialized job |
+| **Working a batch of jobs together** | **No.** ActiveJob runs one job at a time |
+| **`release`: retrying the same job, with its id, keys and groups** | **No.** An ActiveJob retry is a new put |
+| **Bodies that aren't ActiveJob's**, from other languages or for speed | **No** |
+| Live limits, listing and kicking buried jobs, `cancel`, stats | Not about a job's code. Use the client |
 
-## 2. The decision
+The three in bold are what apps go around ActiveJob for today: pushing a thousand
+updates to a search server in one request, sorting a batch of downloads by host to
+reuse connections, and working bodies of their own.
 
-"An adapter that works as closely as possible" and "the ideal Tuber-native
-system" are not two products. They are one adapter plus one opt-in mixin, and
-both ship in this gem.
+So `Tuber::Worker`, in tuber-ruby, has every feature, and ActiveJob is one kind of
+handler it can run. The adapter is a good default, and not the limit.
 
-Reasoning:
+## Two gems
 
-- The core ActiveJob contract maps onto Tuber with **no loss** (see §3).
-- The Tuber-only features (idempotency, concurrency keys, groups, after,
-  weighted tubes, batch reserve) have no ActiveJob equivalent, but that is the
-  position every serious adapter is in. Solid Queue's `limits_concurrency`,
-  GoodJob batches and sidekiq-unique-jobs are all adapter-specific extensions
-  layered on the plain contract. Nobody expects them from ActiveJob core.
-- A plain-Ruby (non-Rails) job DSL is deferred until someone asks. The worker
-  and the mixin already deliver every Tuber feature; the non-ActiveJob Ruby job
-  market is tiny.
+| tuber-ruby (`tuber`) | tuber-rails |
+|---|---|
+| `Tuber::Worker`: threads, weights, batches, retries by release, `keep_alive`, outages, shutdown | The ActiveJob adapter |
+| `Tuber.current_job` | Job options: `set(group:, after:, ...)` and the class-level `tuber` |
+| | Railtie, `config/tuber.rb`, the worker command and its generator |
+| | Recurring jobs from `config/recurring.yml` |
 
-## 3. Core contract mapping
+The brief chose one gem. Two suit it better: tuber-ruby supports Ruby 2.7 and plain
+beanstalkd and has no dependencies, where the adapter needs a Rails version matrix and
+can then declare what it needs. An app still adds one line, as tuber-rails depends on
+tuber.
 
-| ActiveJob                 | Tuber                                           |
-| ------------------------- | ----------------------------------------------- |
-| `queue_name`              | tube (with `queue_name_prefix` applied, see §7) |
-| `priority` (lower first)  | `pri` (same direction, 0..2^32-1; clamp/document negatives; nil → config default) |
-| `wait` / `wait_until`     | `delay` (`enqueue_at` → `max(ts - now, 0)`)     |
-| `retry_on`                | AJ re-enqueues itself: a new `put` with delay   |
-| `discard_on`              | worker deletes                                  |
-| uncaught exception        | worker buries (configurable, see §6.2)          |
-| `provider_job_id`         | id returned by `put`                            |
-| `enqueue_after_transaction_commit?` (7.2+) | true                           |
-| `enqueue_all` (7.1+, optional) | loop of puts for now; pipelining later if the server grows a batch put |
-| `stopping?` (8.1 continuations) | worker shutdown flag                      |
+- **Rails 8.0 and up**, so Ruby 3.2 and up. Rails 7.2's support ended in August
+  2026. Lowering the floor later is easy, and
+  raising it isn't.
+- **The module is `TuberRails`.** `Tuber` is a class, and with a `Tuber::Rails` in it,
+  `Rails.logger` in any code inside `class Tuber` would mean the wrong `Rails`.
 
-Payload on the wire: `JSON.dump(job.serialize)` plus a `"tuber"` key (see §5.2).
-Execution: `ActiveJob::Base.execute(job_data)`.
+## What apps have learned
 
-## 4. Components and build order
+Five Rails apps that use tuber each have an adapter, a worker loop and a schedule sync of
+their own, about 2,500 lines between them. They are the specification, more than the
+brief was:
 
-1. **Framework-agnostic worker** (`Tuber::Worker`, CLI `tuber-worker`).
-   Reserve loop, thread pool with one connection per thread (a connection is
-   request/response; it cannot be shared across concurrent reserves), touch
-   heartbeat, bury/delete on failure, TERM/INT handling with drain, queue
-   weights and reserve mode as config. The existing `process!` loop is the
-   seed. ActiveJob is the first dispatch target, not the only possible one.
-2. **Adapter** `ActiveJob::QueueAdapters::TuberAdapter` at
-   `lib/active_job/queue_adapters/tuber_adapter.rb`, so Rails autoloads it from
-   `queue_adapter = :tuber`. Sidekiq pattern: file lives in this gem, **no
-   activejob dependency in the gemspec**, loads only when required.
-   Subclass `ActiveJob::QueueAdapters::AbstractAdapter` when it exists (7.2+).
-3. **Extensions mixin** `Tuber::ActiveJob` (name TBD; avoid clashing with the
-   `ActiveJob::` namespace) providing class-level `tuber ...` and per-call
-   `set(...)` support for the four Tuber options (§5).
-4. **Railtie** (optional, tiny): logging, `config.tuber` block, prefix handling.
-5. Deferred: plain-Ruby job DSL.
+| What happened | So |
+|---|---|
+| A worker thread died in a short outage. The process went on looking healthy, and did nothing for a day | A dead thread stops the process, with a non-zero exit |
+| Jobs longer than their TTR ran in six copies at once | `keep_alive` around every job |
+| One thread is kept for `default`, so that slow jobs can't take them all | Lanes: groups of threads with their own tubes |
+| Mail jobs ran before the transaction that queued them committed, and failed | After commit by default |
+| An idle worker polled ten times a second | Reserve with a timeout |
+| One outage made thousands of error reports | An outage is reported once, by the gem's `on_outage` |
+| A schedule entry whose body has a new `job_id` or `enqueued_at` changes at every deploy | Recurring bodies are the same for every build |
 
-## 5. Getting the four Tuber options in
+## `Tuber::Worker`
 
-### 5.1 API shape
+```ruby
+worker = Tuber::Worker.new
 
-Two kinds of option, by where the value comes from:
+worker.lane tubes: { "critical" => 6, "default" => 2 }, threads: 4 do |job|
+  import(job.body)
+end
 
-- **Idempotency and concurrency** derive from the job's arguments → class-level
-  lambdas, evaluated with `instance_exec(*arguments, &lambda)` at enqueue time
-  (same feel as Solid Queue's `limits_concurrency key: ->(contact) { ... }`).
-- **Group and after** are per-workflow ids the caller knows at enqueue time →
-  `set(...)`.
+worker.lane tubes: "search-updates", batch: 1000, retries: 5 do |jobs|
+  search.push(jobs.map(&:body))
+end
 
-Support both forms for all four; per-call overrides class-level. Those are just
-the natural homes.
+worker.run   # until TERM or INT
+```
+
+- **A client for each thread**, as threads that reserve can't share one.
+- **A job that returns is deleted, and one that raises is buried** with the error's class
+  as its reason. One the handler released, buried or deleted itself is left alone.
+  A batch is the same: whatever the handler didn't settle is deleted, or buried.
+- **`retries: 5`** releases a failed job with a growing delay instead, and buries it when
+  they run out, counting from its last kick. The default is 0.
+- **`keep_alive`** touches every 30 seconds, or a third of the job's TTR if that's less,
+  for at most 4 hours. The TTR then says only how long a killed worker's job waits.
+- **On TERM** it stops reserving and lets jobs finish for `shutdown_timeout`, 8 seconds
+  unless set, as Docker kills after 10. It releases what's left, so those run again at
+  once.
+- **`Tuber.current_job`** is the job this thread is running. It's a thread variable and
+  not `Thread.current[]`, which code inside an Enumerator wouldn't see.
+- **No forking, and no memory limit.** Run more processes, or stop the worker from a
+  thread of the app's own with `worker.stop!`.
+
+## The adapter
+
+| ActiveJob | Tuber |
+|---|---|
+| `queue_name` | The tube, with Rails' own `queue_name_prefix` if set |
+| `priority` | `pri`, lower first in both |
+| `wait`, `wait_until` | `delay`, worked out again for each try |
+| `perform_all_later` | `put_batch` for each tube. Jobs with `after:` go last |
+| `provider_job_id` | The id the put returned |
+| `stopping?` (Rails 8.1's continuations) | True once the worker is told to stop |
+| `retry_on`, `discard_on` | ActiveJob's own. The worker deletes the original |
+| An error nothing handled | The worker buries the job |
+
+### Options
 
 ```ruby
 class ImportRowJob < ApplicationJob
-  include Tuber::ActiveJob
-  tuber ttr: 600,
-        idempotency: ->(row) { "import-row-#{row.id}" }, idempotency_ttl: 300,
-        concurrency: ->(row) { "account-#{row.account_id}" }, concurrency_limit: 3
+  tuber idempotency: ->(row) { "row-#{row.id}" },
+        concurrency: ->(row) { "account-#{row.account_id}" }, concurrency_limit: 3,
+        rate: "supplier-api",
+        ttr: 60
 end
 
-rows.each { |row| ImportRowJob.set(group: "import-#{batch.id}").perform_later(row) }
-SendSummaryJob.set(after: "import-#{batch.id}").perform_later(batch)
+rows.each { |row| ImportRowJob.set(group: "import-7").perform_later(row) }
+SummaryJob.set(after: "import-7").perform_later
 ```
 
-`ttr` is also a class-level option. The client default of 120s is wrong for
-typical Rails jobs; per-class config plus the worker heartbeat covers it.
+Each can be given either way, and `set` wins. `idempotency_ttl: 300` keeps the key after
+the job is deleted, and `idempotency_until: :reserved` only until it starts. Every job
+class has them, mailers included.
 
-Naming: Solid Queue uses `group:` inside `limits_concurrency` to mean a
-*concurrency* group. Ours means a fan-out set. Keep the Tuber vocabulary
-(`group`, `after`, `idempotency`, `concurrency`) but call the difference out
-in the README for people migrating.
+They are kept in the job's payload, and `set` adds to them. Otherwise a retry loses
+them: `retry_on` calls `set` again with only its own options.
 
-### 5.2 Mechanics inside ActiveJob (three overrides, all documented extension points)
+### Three ways to lose a job
 
-1. **`set(options)`** — capture `:idempotency`, `:idempotency_ttl`,
-   `:concurrency`, `:concurrency_limit`, `:group`, `:after`, `:ttr` onto
-   instance attributes, then `super`. ActiveJob's own `set` silently ignores
-   unknown keys, which is why plain `set(group:)` does nothing today.
-   `ConfiguredJob#perform_later` → `job.enqueue(options)` → `set(options)`, so
-   both `MyJob.set(...).perform_later` and `job.enqueue(...)` flow through it.
-2. **`serialize` / `deserialize`** — add a `"tuber"` hash to the job payload
-   (`super.merge("tuber" => ...)` / `super; self.tuber_options = job_data["tuber"]`).
-   This is what makes retries work: `retry_on` re-enqueues the **same
-   deserialized instance**, so group, concurrency key, ttr etc. are already on
-   it. Priority and queue name survive retries by exactly this mechanism.
-3. **Adapter put** — evaluate lambdas, build `idp:` / `con:` / `grp:` / `aft:`
-   options and pass them to `Tube#put`, which already speaks all four tags
-   (`idp: [key, ttl]`, `con: [key, limit]`, `grp:`, `aft:`). Set
-   `job.provider_job_id` from the response id.
+Each was tested on 2026-12-22, with ActiveJob 8.1.4.1, and the first with tuber 0.35.0.
 
-### 5.3 Concurrency — nothing to design
+1. **A retry that's a duplicate of itself.** A retry is a new put, made while the original
+   is still reserved and holds the key. Tuber answers `INSERTED 1 RESERVED`, the worker
+   deletes job 1, and the retry is gone. One app avoids it by putting
+   `job.executions` in each key by hand.
+   - The adapter compares the id with `Tuber.current_job`, and if it's the same job, puts
+     again without the key. Tested: the retry then runs.
+   - Until that retry has run, another put with the key gets in. That's as long as the
+     retry's `wait`, not the moment the brief thought.
+   - With `idempotency_until: :reserved` there's no collision, and the retry keeps its key.
+   - Any other duplicate is a real one: the job has the original's `provider_job_id`,
+     and `tuber_deduplicated?` is true.
+2. **A retry that tuber refuses**, as when it's full. If the adapter raises
+   `ActiveJob::EnqueueError`, as Rails suggests, ActiveJob swallows it, and the worker
+   deletes the original. So the adapter raises the gem's own error, and the original is
+   buried. In a web request `perform_later` raises too, where `EnqueueError` would have
+   it return false, which few callers check.
+3. **A put whose reply is lost.** Tuber may have the job or not. The adapter sends it
+   again, so a job without a key can run twice, but isn't lost.
 
-Pure put option; the worker is oblivious. A retry is a fresh put with the same
-key (from the deserialized options) and the original is deleted afterwards.
+### Wrong in the brief
 
-### 5.4 Group / after — works as-is, one favourable accident, two caveats
+- **Rails doesn't find an adapter by its path.** `queue_adapter = :tuber` raises
+  `NameError` unless the file is loaded, so the railtie loads it.
+- **`enqueue_after_transaction_commit?` on the adapter is only in Rails 7.2.** From 8.0
+  it's a setting on the job class, and 8.1's default is false. The railtie sets it to
+  true on `ActiveJob::Base`, where an app or a job class can change it.
+- **`after:` with `wait:` works.** Tuber checks the group when the delay is up. Tested.
+- **Jobs that queue jobs don't need the worker's own connection.** Threads can share a
+  client for puts since gem 0.21.
+- **The worker needn't wrap jobs in the Rails executor.** ActiveJob's railtie does.
+- **Batch reserve isn't a detail of the worker.** Four of the five apps reserve in
+  batches, and two need to see the whole batch.
 
-Server facts (checked in `server.rs` put path and `docs/protocol.md`):
-- `aft:` on a group that is empty or already complete → job goes straight to
-  ready.
-- Buried jobs block group completion.
+## The Rails worker
 
-- **Favourable accident — retry ordering.** The retry `put` joins the group
-  *before* the worker deletes the original, so the group count never touches
-  zero mid-retry and the fan-in job cannot fire early. If the worker deleted
-  first this would be a race. Keep this ordering.
-- **Caveat — enqueue ordering.** Members must be put before the `after:` job.
-  Inside a transaction with `enqueue_after_transaction_commit` the deferred
-  enqueues flush in order, so this holds; `perform_all_later` across the two
-  classes would not guarantee it. Document.
-- **Caveat — exhausted retries.** When `retry_on` gives up the exception
-  escapes, the worker buries, and the buried job blocks the group until kicked.
-  Probably correct for a pipeline, but the worker needs `--on-failure
-  bury|delete` and the README needs a kick story.
-- **To verify on the server:** in the put path the `delay > 0` branch is taken
-  *before* the `hold_for_group` check, so a delayed `after:` job relies on the
-  group being re-checked when the delay expires (there is a check near the
-  promotion path, `server.rs` ~L1459). Write a test for `set(after:, wait:)`
-  before wiring them together.
+`bin/rails generate tuber:install` writes `bin/jobs` and `config/tuber.rb`:
 
-### 5.5 Idempotency — the one with a real bug to design around
+```ruby
+# config/tuber.rb
+active_job queues: { default: 10, mailers: 5, slow: 2 }, threads: 3
+active_job queues: :default, threads: 1
 
-Server facts: `idp:` dedupes against a live job in **any** state, including
-`RESERVED`, and answers `INSERTED <id> <STATE>`. The connection already parses
-`STATE` into `res[:state]` (present only on a dedup hit). The server behaviour
-is right and must not change: a retry and a duplicate are indistinguishable on
-the wire, and "retry" is a client-framework concept. The `STATE` token is
-exactly what the client needs.
-
-The trap: ActiveJob retries by putting a new job with an updated body
-(`executions` and `exception_executions` live in the payload) and the worker
-deletes the original afterwards. The original is reserved for the whole of
-`perform`, so any keyed put from inside that job can only collide with itself:
-the server returns the original id, ActiveJob swallows the error, the worker
-deletes the original, the retry is gone. The same trap catches a job that
-reschedules itself with the same key at the end of `perform` (fresh instance,
-`executions == 0`, so a retry-count rule would miss it).
-
-**Adapter rule, covers both cases:**
-- The worker records the job it is running in a thread-local (id, connection).
-- On a dedup hit, the adapter compares the returned id with the current job.
-  Match + state `RESERVED` ⇒ self-collision ⇒ re-put **without** the
-  idempotency key.
-- Any other dedup hit is a genuine duplicate: set `job.tuber_deduplicated = true`
-  and carry the original's `provider_job_id`. Do **not** return `false` from
-  `perform_later` — that already means "an enqueue callback aborted".
-- Enqueues from a web process have no current job, so nothing changes there.
-- (Optional optimisation: skip the key up front when `executions > 0` to save a
-  round trip on retries. Not needed for correctness.)
-
-**Cost, to document:** the retried/rescheduled job runs unkeyed. Between the
-original's delete and the replacement's run, a new enqueue with the same key
-can get in and two copies exist. Narrow window, only for keyed jobs mid-retry.
-
-**Rejected approaches:**
-- `release` as the retry (native beanstalk retry keeps id/key/group, which is
-  what we want) — bodies are immutable, and the per-exception attempt counts
-  that `retry_on` needs cannot be reconstructed from job stats
-  (`reserves`/`releases` are totals). Would retry forever.
-- Delete-then-put from the adapter — the enqueue connection cannot delete a job
-  another connection holds reserved; and even on the worker's connection the
-  group count touches zero between the two commands and fires fan-in early.
-
-**Clean fix, later, only on evidence someone hits the window — a server
-primitive:**
-
-```
-put <pri> <delay> <ttr> <bytes> idp:K rpl:<id>
+batch "search-updates", size: 1000, retries: 5 do |jobs|
+  SearchIndex.push(jobs)
+end
 ```
 
-"Supersede job `<id>`, which this connection holds reserved": insert the new
-job, then delete the old one, as one operation. Dedup check ignores `<id>`,
-group accounting never dips, the replacement keeps its idempotency key,
-concurrency key and group. Not ActiveJob-specific: any framework that stores
-attempt counts in the body has the same problem. Requires in-job enqueues to
-run on the worker's own connection — which the worker should do anyway
-(thread-local connection, no pool checkout inside `perform`).
+Recurring jobs are in `config/recurring.yml`, and are sent to tuber when
+the worker starts. An entry's idempotency key is its name, so a fire is skipped while the
+last is still queued.
 
-## 6. Worker design notes
+## Order of work
 
-### 6.1 Reserve modes are worker config, not job API
+Each step is of use without the next.
 
-ActiveJob has no opinion about workers. The contract is `enqueue`,
-`enqueue_at` and `Base.execute`; everything about reserving belongs to the
-adapter gem's worker. Every Rails app already has several queues (`default`,
-`mailers`, `active_storage_analysis`, `active_storage_purge`, Action Mailbox),
-so the worker **must** watch multiple tubes. Weighted mode is exactly Sidekiq's
-`-q critical,5 -q default,1`. Batch reserve + `touch_all` is an internal
-optimisation ActiveJob never sees.
+1. **tuber-ruby 0.24.0**: `Tuber.current_job` and `Tuber::Worker`, tested against a real
+   tuber and the outage proxy its tests have.
+2. **tuber-rails 0.1.0**: the adapter, options, railtie and worker, tested on Rails 8.0
+   and 8.1. The three ways to lose a job are its first tests.
+3. **One app moves to it**, the one whose adapter and worker are nearest to this. Whatever
+   doesn't fit changes the design while it's still cheap.
+4. **tuber-rails 0.2.0**: recurring jobs, then the other apps, one at a time. An app with
+   its own envelope around a job's payload needs a release that reads both.
+5. **The benchmark** against Sidekiq, GoodJob and Solid Queue.
 
-Proposed CLI:
+## Left out for now
 
-```
-tuber-worker -q critical,6 -q default,2 -q mailers,1 \
-             --mode weighted|fifo --threads 5 --batch 10 \
-             --on-failure bury|delete --url localhost:11300
-```
-
-### 6.2 Failure semantics
-
-- `retry_on` handled by AJ (new put + worker deletes original).
-- `discard_on` → AJ swallows → worker deletes.
-- Uncaught → bury by default (keeps the job for inspection / kick). `--on-failure delete` for people who don't want buried jobs blocking groups.
-- TTR heartbeat: a timer thread calling `touch` (or `touch_all` when batching)
-  at ~ttr/2. `DeadlineSoonError` on reserve must be handled.
-
-### 6.3 Connections
-
-- One connection per worker thread. Thread-local so in-job enqueues reuse it.
-- Enqueue side (Puma): a connection per thread or a pool. The TODO already
-  notes the pool doesn't evict dead connections; Rails as a client will expose
-  that.
-
-## 7. Packaging, compatibility, tests
-
-- Single gem, optional `require "tuber/active_job"`; adapter file at the
-  ActiveJob autoload path; no runtime dependency on activejob.
-- `queue_name_prefix` (`myapp_production_default`) must be applied identically
-  on the enqueue side and in worker queue config. Tube names allow
-  `A-Za-z0-9-+/;.$_()` up to 200 bytes; validate/raise on bad AJ queue names.
-- Ruby floor stays 2.7 for the client; ActiveJob 7.2+ needs Ruby 3.1, so the
-  adapter CI matrix is narrower. Add Rails 7.1 / 7.2 / 8.x jobs to CI using the
-  tuber container CI already spins up.
-- Tests (write them first, watch them fail):
-  - adapter: enqueue / enqueue_at / priority / prefix / provider_job_id
-  - mixin: `set` capture, serialize round-trip, lambda evaluation, per-call
-    override of class-level
-  - idempotency: genuine dedup sets flag; self-collision on retry re-puts
-    unkeyed and the retry actually runs; self-reschedule pattern works
-  - groups: retry mid-group does not fire fan-in; exhausted retries bury and
-    block; `after:` + `wait:` (server behaviour check)
-  - concurrency: limit respected across worker threads
-  - worker: multi-tube watch, weights, touch heartbeat, drain on TERM,
-    bury vs delete
-
-## 8. Implementation order
-
-1. Worker core (reserve loop, threads, heartbeat, signals, CLI) — usable with
-   `jobs.register` handlers immediately.
-2. Adapter + `Base.execute` dispatch in the worker.
-3. Mixin: `ttr`, `concurrency`, `group`/`after`.
-4. Idempotency with the self-collision rule and `tuber_deduplicated?`.
-5. Railtie, README section, CHANGELOG.
-6. Later / server: `rpl:` supersede tag; batch put for `enqueue_all`.
+- **A plain-Ruby job class.** `Tuber::Worker` takes a block, which is enough.
+- **Batches in ActiveJob classes**, such as a `perform_batch`. The `batch` lane may be
+  enough, and the first apps to move will show whether it is.
+- **`rpl:<id>` on a put**, for the server: replace the job I hold with this one, in one
+  step. A retry would then keep its key. It's worth it if the gap in 1 above bites
+  someone who can't use `idempotency_until: :reserved`.
