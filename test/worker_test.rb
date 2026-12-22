@@ -36,9 +36,10 @@ describe Tuber::Worker do
 
   # Runs a worker with one lane on the test's tube, in a thread. +options+ are
   # the lane's, but for the worker's own.
-  def work(address: tuber_address, session: nil, shutdown_timeout: 8, on_error: nil, **options, &block)
+  def work(address: tuber_address, session: nil, shutdown_timeout: 8, on_connect: nil, on_error: nil, **options, &block)
     worker = Tuber::Worker.new(address, session: session, shutdown_timeout: shutdown_timeout)
     worker.lane(tubes: @tube.name, **options, &block)
+    worker.on_connect(&on_connect) if on_connect
     worker.on_error(&on_error) if on_error
     start(worker)
     worker
@@ -292,6 +293,94 @@ describe Tuber::Worker do
       work(on_error: ->(*) { raise 'the tracker is down' }) { raise KeyError }
       eventually("not buried") { state(put) == 'buried' }
       assert_match(/on_error raised RuntimeError: the tracker is down/, logged.last)
+    end
+  end
+
+  describe 'an on_connect' do
+    it "is given each thread's client, before it takes a job" do
+      clients = Queue.new
+      2.times { @tube.put('x') }
+      work(threads: 2, on_connect: ->(client) { sleep 0.2; clients << client }) do |job|
+        @done << [job.client, clients.size]
+        sleep 0.5
+      end
+      ran = [take, take]
+
+      assert_equal 2, clients.size
+      assert_equal Array.new(2) { clients.pop.object_id }.sort, ran.map { |client, _| client.object_id }.sort
+      assert_operator ran.first.last, :>=, 1
+    end
+
+    it "can give a key its limit" do
+      require_cons!
+      key = "worker-test-#{rand(1 << 30)}"
+      2.times { @tube.put('x', con: key) }
+      started = Queue.new
+      work(threads: 2, on_connect: ->(client) { client.cons.default(key, limit: 2) }) do
+        started << 1
+        sleep 0.01 until started.size == 2 # which one at a time never is
+        @done << 1
+      end
+
+      take
+      take
+    ensure
+      @beanstalk.cons.set(key, limit: nil) if key
+    end
+
+    it "can change how a lane's weights work" do
+      require_tuber!
+      @tube.put('x')
+      worker = Tuber::Worker.new(tuber_address)
+      worker.lane(tubes: { @tube.name => 2, 'worker_test_other' => 1 }) do |job|
+        @done << job.client.connection.instance_variable_get(:@reserve_mode).to_s
+      end
+      worker.on_connect { |client| client.tubes.reserve_mode(:weighted) }
+      start(worker)
+
+      assert_equal 'weighted', take
+    end
+
+    it "that raises stops the worker, and run raises why" do
+      put = @tube.put('x')
+      work(on_connect: ->(_) { File.read('/no/such/limits.yml') }) {}
+
+      assert_instance_of Errno::ENOENT, result
+      assert_equal 'ready', state(put)
+      assert_empty logged
+    end
+
+    it "isn't called again when the client reconnects, and is when it never got through" do
+      @proxy = OutageProxy.new(tuber_host, tuber_port)
+      calls = Queue.new
+      connect = lambda do |client|
+        calls << client
+        @proxy.stop if calls.size == 1
+        client.tubes.all
+      end
+      work(address: "127.0.0.1:#{@proxy.port}", on_connect: connect) { |job| @done << [job.body, job.client] }
+      assert_match(/waiting for the server: Tuber::NotConnected/, take(@logged))
+      @proxy.start
+      @tube.put('one')
+      body, client = take
+      assert_equal 'one', body
+      assert_equal 2, calls.size
+      refute_same calls.pop, client
+      assert_same calls.pop, client
+
+      @proxy.stop
+      @proxy.start
+      @tube.put('two')
+      assert_equal ['two', client], take
+      assert_equal 0, calls.size
+    end
+
+    it "that's still running when the worker has to stop has its client closed" do
+      worker = work(shutdown_timeout: 0.1, on_connect: ->(client) { @done << client; sleep }) {}
+      client = take
+
+      assert_nil stop(worker)
+      assert_nil client.connection.connection
     end
   end
 

@@ -715,11 +715,17 @@ worker.lane(tubes: "search-updates", batch: 1000, retries: 5) do |jobs|
   search.push(jobs.map(&:body))
 end
 
+worker.on_connect { |client| client.cons.default("shopify", limit: 4) }
 worker.on_error { |error, job| ErrorTracker.notify(error) }
 worker.run
 ```
 
 Each lane has threads of its own, so slow jobs in one don't hold up another's.
+
+`on_connect` is given each thread's own client before it takes a job, for the limits of
+[`con:`](#limits-on-the-key-tuber-0220) and [`rate:`](#rate-keys-tuber-0240) keys, say, or
+`client.tubes.reserve_mode(:weighted)` for a lane whose weights should work that way. The
+client puts all of those back itself when it reconnects, so it isn't called again.
 
 | Option | |
 |---|---|
@@ -736,7 +742,7 @@ Each lane has threads of its own, so slow jobs in one don't hold up another's.
 | It deleted, released or buried the job itself | Leaves the job alone. In a batch, that goes for each job |
 | The server is away, at the start or later | [Waits for it](#workers-wait-for-the-server) |
 | `TERM`, `INT` or `worker.stop!` | Takes no more jobs, and gives those running 8 seconds, or `Tuber::Worker.new(shutdown_timeout: 25)`. It releases what's left, so another worker can start it at once |
-| A thread dies, as of `NoMemoryError` | Stops, and `run` raises the error, so that whatever runs the process starts a whole one again |
+| A thread dies, as of `NoMemoryError`, or `on_connect` raises | Stops, and `run` raises the error, so that whatever runs the process starts a whole one again |
 
 Everything it logs goes to `config.logger`, or to standard error without one. With
 `Tuber::Worker.new(session: "worker-1")`, a worker that was killed gives its old jobs
